@@ -11,7 +11,11 @@ export function resizeGeometry(item,matrix,transformStyle=true){
   const local=item.matrix.inverted().append(matrix).append(item.matrix);
   const corner=item instanceof paper.Path&&item.data.cornerEffect?cornerModel(item):null;
   if(item instanceof paper.Path)item.segments.forEach(segment=>segment.transform(local));
-  else item.children.forEach(child=>resizeGeometry(child,local,!(item instanceof paper.CompoundPath)));
+  else {
+    item.children.forEach(child=>resizeGeometry(child,local,!(item instanceof paper.CompoundPath)));
+    // Paper.js can keep a moved group's old bounds after its children resize.
+    if(item instanceof paper.Group)item.matrix.set(item.matrix);
+  }
   if(transformStyle&&item instanceof paper.PathItem)for(const color of [item.fillColor,item.strokeColor])if(color?.type==='gradient')color.transform(local);
   if(corner){
     corner.source=corner.source.map(values=>{
