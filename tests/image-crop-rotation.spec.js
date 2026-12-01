@@ -3,19 +3,25 @@ import {rotateSelection, useCropTool} from './helpers/canvas-transforms.js';
 import {test,expect} from '@playwright/test';
 test.use({launchOptions:{executablePath:'/usr/bin/google-chrome'}});
 
-async function output(page){
- await page.locator('#save').click();const downloading=page.waitForEvent('download');await page.locator('#download-svg').click();
+async function output(page,{simplePaths=false,selection=false}={}){
+ await page.locator('#save').click();
+ if(simplePaths)await page.locator('#vector-text').check();
+ if(selection)await page.locator('#export-selected').check();
+ const downloading=page.waitForEvent('download');await page.locator('#download-svg').click();
  return Buffer.concat(await(await(await downloading).createReadStream()).toArray()).toString();
 }
 async function open(page,svg){
  page.once('dialog',d=>d.accept());await page.locator('#file').setInputFiles({name:'crop.svg',mimeType:'image/svg+xml',buffer:Buffer.from(svg)});
  await expect(page.locator('#status')).toContainText('SVG opened');
 }
-async function setup(page){
+async function insertColorGrid(page){
  await page.goto('/');
  const png=await page.evaluate(()=>{const c=document.createElement('canvas');c.width=200;c.height=100;const ctx=c.getContext('2d');for(const [color,x,y] of [['red',0,0],['blue',100,0],['green',0,50],['orange',100,50]]){ctx.fillStyle=color;ctx.fillRect(x,y,100,50);}return c.toDataURL().split(',')[1];});
  await page.locator('#image-file').setInputFiles({name:'colors.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
- await expect(page.locator('#status')).toContainText('Image inserted');for(let i=0;i<3;i++)await rotateSelection(page);
+ await expect(page.locator('#status')).toContainText('Image inserted');
+}
+async function setup(page){
+ await insertColorGrid(page);for(let i=0;i<3;i++)await rotateSelection(page);
  return output(page);
 }
 async function projectPoint(page,xy){return page.evaluate(async xy=>{
@@ -35,6 +41,61 @@ async function expectClipped(page,svg,original,polygon,subtract=false){
  },{svg,original,polygon,subtract});
  expect(difference.differences).toBeLessThan(12);
 }
+
+async function sampleImages(page,svg,points){
+ return page.evaluate(async({svg,points})=>{
+  const image=new Image();
+  image.src='data:image/svg+xml;charset=utf8,'+encodeURIComponent(svg);
+  await image.decode();
+  const canvas=document.createElement('canvas');
+  canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;
+  const context=canvas.getContext('2d');
+  context.drawImage(image,0,0);
+  return points.map(([x,y])=>Array.from(context.getImageData(x,y,1,1).data));
+ },{svg,points});
+}
+
+test('SVG exports give a duplicated image and its crop independent masks',async({page})=>{
+ await insertColorGrid(page);
+ await page.keyboard.press('Control+d');
+ const start=await projectPoint(page,[560,430]),end=await projectPoint(page,[560,630]);
+ await page.mouse.move(start.x,start.y);await page.mouse.down();await page.mouse.move(end.x,end.y,{steps:8});await page.mouse.up();
+ await useCropTool(page);
+ await page.locator('#image-crop summary').click();
+ await page.locator('#crop-left').fill('50');
+ await page.locator('#apply-crop').click();
+ await expect(page.locator('#status')).toHaveText('Image cropped');
+
+ const red=[255,0,0,255],blue=[0,0,255,255],transparent=[0,0,0,0];
+ const points=[[480,380],[600,380],[480,600],[600,600]];
+ const expected=[red,blue,transparent,blue];
+ expect(await sampleImages(page,await output(page),points)).toEqual(expected);
+
+ await page.locator('[data-tool=select]').click();
+ await page.keyboard.press('Control+a');
+ await page.locator('#group-objects').click();
+ const grouped=await output(page);
+ expect(await sampleImages(page,grouped,points)).toEqual(expected);
+ const legacy=await page.evaluate(svg=>{
+  const doc=new DOMParser().parseFromString(svg,'image/svg+xml');
+  const sharedDefs=doc.querySelector('defs');
+  for(const item of doc.querySelectorAll('[clip-path]')){
+   const clip=doc.getElementById(item.getAttribute('clip-path').slice(5,-1));
+   const wrapper=doc.createElementNS(doc.documentElement.namespaceURI,'svg');
+   const defs=doc.createElementNS(wrapper.namespaceURI,'defs');
+   clip.id='clip-1';item.setAttribute('clip-path','url(#clip-1)');
+   item.replaceWith(wrapper);wrapper.append(defs,item);defs.append(clip);
+  }
+  sharedDefs.remove();
+  return new XMLSerializer().serializeToString(doc);
+ },grouped);
+ await open(page,legacy);
+ expect(await sampleImages(page,await output(page),points)).toEqual(expected);
+
+ await page.keyboard.press('Control+a');
+ const selection=await output(page,{simplePaths:true,selection:true});
+ expect(await sampleImages(page,selection,[[52,22],[172,22],[52,242],[172,242]])).toEqual(expected);
+});
 
 test('drag crop stays aligned with the canvas on a rotated image and survives undo and SVG reopening',async({page})=>{
  const original=await setup(page),polygon=[[480,373],[568,373],[568,443],[480,443]];
